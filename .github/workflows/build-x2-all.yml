@@ -19,9 +19,138 @@ env:
   KERNEL_REPO: https://gitlab.com/msm8996-mainline/linux.git
 
 jobs:
-  build-all:
+  build-debian-base:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout fork repo
+        uses: actions/checkout@v4
+
+      - name: Install rootfs build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            mmdebstrap arch-test qemu-user-static binfmt-support \
+            debian-archive-keyring zstd xz-utils curl
+          sudo update-binfmts --enable qemu-aarch64 2>/dev/null || true
+          sudo systemctl restart systemd-binfmt 2>/dev/null || true
+
+          # Ensure Ubuntu 24.04 has up-to-date Debian 13 (trixie) archive keys
+          KEYRING_DEB=$(curl -fsSL http://deb.debian.org/debian/pool/main/d/debian-archive-keyring/ \
+            | grep -oE 'debian-archive-keyring_[0-9][^"]*_all\.deb' | sort -V | tail -1 || true)
+          if [ -n "$KEYRING_DEB" ]; then
+            echo "Installing latest keyring: $KEYRING_DEB"
+            curl -fsSL "http://deb.debian.org/debian/pool/main/d/debian-archive-keyring/$KEYRING_DEB" -o /tmp/keyring.deb
+            sudo dpkg -i /tmp/keyring.deb || true
+            rm -f /tmp/keyring.deb
+          fi
+
+          arch-test arm64
+          mmdebstrap --version
+
+      - name: Build pre-configured Debian 13 (trixie) arm64 base rootfs
+        env:
+          FINAL_MIRROR: ${{ github.event.inputs.debian_mirror || 'http://mirrors.aliyun.com/debian' }}
+        run: |
+          set -euo pipefail
+          ROOTFS="$PWD/debian13-rootfs"
+          sudo rm -rf "$ROOTFS"
+
+          sudo mmdebstrap \
+            --architectures=arm64 \
+            --variant=minbase \
+            --components="main,contrib,non-free,non-free-firmware" \
+            --include="systemd,systemd-sysv,dbus,udev,kmod,sudo,bash,coreutils,util-linux,procps,less,nano,ca-certificates,curl,wget,iproute2,iputils-ping,net-tools,openssh-server,wpasupplicant,dhcpcd-base,iw,rfkill,wireless-regdb,firmware-atheros,bluez,tzdata" \
+            trixie "$ROOTFS" "http://deb.debian.org/debian"
+
+          # Verify usr-merged /lib -> usr/lib symlink
+          test -L "$ROOTFS/lib"
+
+          # Install LeEco x2 QCA6174 Android board data (both required names)
+          QCA_DIR="$ROOTFS/usr/lib/firmware/ath10k/QCA6174/hw3.0"
+          sudo mkdir -p "$QCA_DIR"
+          sudo cp firmware/qca6174/bdwlan30.bin "$QCA_DIR/board.bin"
+          sudo cp firmware/qca6174/bdwlan30.bin "$QCA_DIR/board-pci-0000:01:00.0.bin"
+          sudo chmod 0644 "$QCA_DIR/board.bin" "$QCA_DIR/board-pci-0000:01:00.0.bin"
+
+          # Disable firmware-6.bin so ath10k uses stable firmware-4.bin
+          for f in "$QCA_DIR"/firmware-6.bin*; do
+            [ -e "$f" ] || continue
+            sudo mv "$f" "$f.disabled"
+          done
+          ls -la "$QCA_DIR"
+
+          # Materialize regulatory.db & .p7s as real files (not absolute symlinks)
+          FW_DIR="$ROOTFS/usr/lib/firmware"
+          for f in regulatory.db regulatory.db.p7s; do
+            if [ -L "$FW_DIR/$f" ]; then
+              target=$(sudo chroot "$ROOTFS" readlink -f "/usr/lib/firmware/$f" || true)
+              if [ -n "$target" ] && [ -f "$ROOTFS$target" ]; then
+                sudo cp "$ROOTFS$target" "$FW_DIR/$f.real"
+                sudo mv -f "$FW_DIR/$f.real" "$FW_DIR/$f"
+              fi
+            fi
+          done
+          ls -la "$FW_DIR"/regulatory* "$FW_DIR"/qca/ || true
+
+          # Basic system configuration: hostname, timezone, SSH root login, WiFi helper
+          echo "x2" | sudo tee "$ROOTFS/etc/hostname" >/dev/null
+          printf '127.0.0.1 localhost x2\n::1 localhost ip6-localhost ip6-loopback\n' \
+            | sudo tee "$ROOTFS/etc/hosts" >/dev/null
+          sudo ln -sf /usr/share/zoneinfo/Asia/Shanghai "$ROOTFS/etc/localtime"
+          echo "Asia/Shanghai" | sudo tee "$ROOTFS/etc/timezone" >/dev/null
+
+          # Configure SSH: initial root password "x2linux" (user should change via passwd)
+          echo "root:x2linux" | sudo chroot "$ROOTFS" /usr/sbin/chpasswd
+          sudo mkdir -p "$ROOTFS/etc/ssh/sshd_config.d"
+          printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' \
+            | sudo tee "$ROOTFS/etc/ssh/sshd_config.d/99-x2-root.conf" >/dev/null
+
+          # Helper scripts and example WiFi config
+          sudo mkdir -p "$ROOTFS/usr/local/sbin" "$ROOTFS/etc/wpa_supplicant"
+          sudo cp scripts/x2-wifi-up.sh "$ROOTFS/usr/local/sbin/x2-wifi-up.sh"
+          sudo sed -i 's/\r$//' "$ROOTFS/usr/local/sbin/x2-wifi-up.sh"
+          sudo chmod +x "$ROOTFS/usr/local/sbin/x2-wifi-up.sh"
+          cat <<'EOF' | sudo tee "$ROOTFS/etc/wpa_supplicant/wpa_supplicant-wlan0.conf.example" >/dev/null
+          ctrl_interface=/run/wpa_supplicant
+          update_config=1
+          country=CN
+
+          network={
+              ssid="YOUR_WIFI_SSID"
+              psk="YOUR_WIFI_PASSWORD"
+          }
+          EOF
+
+          # Point apt sources to the chosen mirror for fast on-device updates
+          cat <<EOF | sudo tee "$ROOTFS/etc/apt/sources.list" >/dev/null
+          deb ${FINAL_MIRROR} trixie main contrib non-free non-free-firmware
+          deb ${FINAL_MIRROR} trixie-updates main contrib non-free non-free-firmware
+          deb ${FINAL_MIRROR}-security trixie-security main contrib non-free non-free-firmware
+          EOF
+
+          # Clean apt caches and stage as zstd-compressed tar preserving numeric owners/modes
+          sudo rm -rf "$ROOTFS/var/cache/apt/archives/"*.deb "$ROOTFS/var/lib/apt/lists/"*
+          mkdir -p stage
+          sudo tar --numeric-owner -C "$ROOTFS" --zstd -cf stage/debian13-base.tar.zst .
+          sudo chown "$(id -u):$(id -g)" stage/debian13-base.tar.zst
+          ls -lh stage/debian13-base.tar.zst
+
+      - name: Upload intermediate Debian 13 base rootfs
+        uses: actions/upload-artifact@v4
+        with:
+          name: intermediate-debian13-base-${{ github.run_number }}
+          path: stage/debian13-base.tar.zst
+          retention-days: 1
+
+  build-kernel-boot:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    outputs:
+      kernel_release: ${{ steps.kbuild.outputs.kernel_release }}
+      kernel_rev: ${{ steps.kclone.outputs.kernel_rev }}
 
     steps:
       - name: Checkout fork repo
@@ -37,7 +166,7 @@ jobs:
           docker image prune -af 2>/dev/null || true
           df -h /
 
-      - name: Install build dependencies
+      - name: Install kernel and busybox build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -45,29 +174,20 @@ jobs:
             device-tree-compiler lz4 zstd xz-utils cpio kmod \
             clang lld llvm make git python3 \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
-            mmdebstrap qemu-user-static binfmt-support debian-archive-keyring
-          sudo update-binfmts --enable qemu-aarch64 2>/dev/null || true
-          sudo systemctl restart systemd-binfmt 2>/dev/null || true
-          # Ensure Ubuntu 24.04 has up-to-date Debian 13 (trixie) archive keys
-          KEYRING_DEB=$(curl -fsSL http://deb.debian.org/debian/pool/main/d/debian-archive-keyring/ \
-            | grep -oE 'debian-archive-keyring_[0-9][^"]*_all\.deb' | sort -V | tail -1 || true)
-          if [ -n "$KEYRING_DEB" ]; then
-            echo "Installing latest keyring: $KEYRING_DEB"
-            curl -fsSL "http://deb.debian.org/debian/pool/main/d/debian-archive-keyring/$KEYRING_DEB" -o /tmp/keyring.deb
-            sudo dpkg -i /tmp/keyring.deb || true
-            rm -f /tmp/keyring.deb
-          fi
+            qemu-user-static
           clang --version | head -1
           dtc --version
-          mmdebstrap --version
 
       - name: Clone mainline msm8996 kernel
+        id: kclone
         env:
           REF: ${{ github.event.inputs.kernel_ref || 'v6.19.5-msm8996' }}
         run: |
           git clone --depth 1 --branch "$REF" "$KERNEL_REPO" kernel-src
           cd kernel-src
-          echo "KERNEL_REV=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          REV=$(git rev-parse HEAD)
+          echo "KERNEL_REV=$REV" >> "$GITHUB_ENV"
+          echo "kernel_rev=$REV" >> "$GITHUB_OUTPUT"
           git log --oneline -1
 
       - name: Apply Le Max 2 DTS, panel driver, and kernel patches
@@ -139,10 +259,8 @@ jobs:
 
           make ARCH=arm64 LLVM=1 olddefconfig >/dev/null
 
-          echo "=== key options ==="
-          grep -E "CONFIG_(ARCH_QCOM|DRM_MSM|DRM_SIMPLEDRM|DRM_PANEL_SHARP_LEECO_X2|SCSI_UFS_QCOM|PHY_QCOM_QMP_UFS|TOUCHSCREEN_ATMEL_MXT|PINCTRL_MSM8996|PSTORE_RAM|USB_DWC3|USB_CONFIGFS|USB_CONFIGFS_ACM|USB_CONFIGFS_NCM|USB_F_NCM|USB_F_ACM|ATH10K|BT_QCA|BT_HCIUART|FRAMEBUFFER_CONSOLE)=" .config || true
-
       - name: Build kernel, DTB, and modules
+        id: kbuild
         run: |
           set -eo pipefail
           cd kernel-src
@@ -161,6 +279,7 @@ jobs:
           make ARCH=arm64 LLVM=1 INSTALL_MOD_PATH=../bundle/modules-stage/usr INSTALL_MOD_STRIP=1 modules_install >/dev/null
           KREL=$(ls ../bundle/modules-stage/usr/lib/modules | head -1)
           echo "KERNEL_RELEASE=$KREL" >> "$GITHUB_ENV"
+          echo "kernel_release=$KREL" >> "$GITHUB_OUTPUT"
           echo "Built kernel release: $KREL"
           rm -f "../bundle/modules-stage/usr/lib/modules/$KREL/build" \
                 "../bundle/modules-stage/usr/lib/modules/$KREL/source"
@@ -169,7 +288,7 @@ jobs:
           cp arch/arm64/boot/dts/qcom/msm8996-leeco-x2.dtb ../bundle/msm8996-leeco-x2.dtb
           tar -C ../bundle/modules-stage -cJf ../bundle/modules.tar.xz usr/lib/modules
           cd ..
-          rm -rf kernel-src
+          rm -rf kernel-src bundle/modules-stage
 
       - name: Build static aarch64 BusyBox
         run: |
@@ -212,7 +331,6 @@ jobs:
           printf '::respawn:/bin/sh\n' > "$R/etc/inittab"
           ( cd "$R" && find . | cpio -o -H newc --quiet ) > bundle/base-initramfs.cpio
 
-          # Normalize init scripts to LF
           cp initramfs/init-debian-disk bundle/init-debian-disk
           cp initramfs/init-debian-systemd bundle/init-debian-systemd
           sed -i 's/\r$//' bundle/init-debian-disk bundle/init-debian-systemd
@@ -245,7 +363,6 @@ jobs:
             --ramdisk bundle/initramfs-debian-systemd.gz \
             --cmdline "$CMDLINE"
 
-          # Verify both boot images are strictly under LK's 64 MiB limit
           for img in bundle/boot-x2-debian-disk.img bundle/boot-x2-debian-systemd.img; do
             sz=$(stat -c %s "$img")
             echo "$img: $sz bytes"
@@ -253,107 +370,12 @@ jobs:
           done
 
           rm -f bundle/base-initramfs.cpio bundle/*.cpio bundle/init-debian-*
-
-      - name: Build pre-configured Debian 13 (trixie) arm64 rootfs
-        env:
-          FINAL_MIRROR: ${{ github.event.inputs.debian_mirror || 'http://mirrors.aliyun.com/debian' }}
-        run: |
-          set -euo pipefail
-          ROOTFS="$PWD/debian13-rootfs"
-          sudo rm -rf "$ROOTFS"
-
-          sudo mmdebstrap \
-            --architectures=arm64 \
-            --variant=minbase \
-            --components="main,contrib,non-free,non-free-firmware" \
-            --include="systemd,systemd-sysv,dbus,udev,kmod,sudo,bash,coreutils,util-linux,procps,less,nano,ca-certificates,curl,wget,iproute2,iputils-ping,net-tools,openssh-server,wpasupplicant,dhcpcd-base,iw,rfkill,wireless-regdb,firmware-atheros,bluez,tzdata" \
-            trixie "$ROOTFS" "http://deb.debian.org/debian"
-
-          # Verify usr-merged /lib -> usr/lib symlink
-          test -L "$ROOTFS/lib"
-
-          # Install compiled kernel modules into usr/lib/modules and run depmod
-          sudo cp -a bundle/modules-stage/usr/lib/modules "$ROOTFS/usr/lib/"
-          sudo chroot "$ROOTFS" /usr/sbin/depmod "$KERNEL_RELEASE"
-
-          # Install LeEco x2 QCA6174 Android board data (both required names)
-          QCA_DIR="$ROOTFS/usr/lib/firmware/ath10k/QCA6174/hw3.0"
-          sudo mkdir -p "$QCA_DIR"
-          sudo cp firmware/qca6174/bdwlan30.bin "$QCA_DIR/board.bin"
-          sudo cp firmware/qca6174/bdwlan30.bin "$QCA_DIR/board-pci-0000:01:00.0.bin"
-          sudo chmod 0644 "$QCA_DIR/board.bin" "$QCA_DIR/board-pci-0000:01:00.0.bin"
-
-          # Disable firmware-6.bin so ath10k uses stable firmware-4.bin
-          for f in "$QCA_DIR"/firmware-6.bin*; do
-            [ -e "$f" ] || continue
-            sudo mv "$f" "$f.disabled"
-          done
-          ls -la "$QCA_DIR"
-
-          # Materialize regulatory.db & .p7s as real files (not absolute symlinks)
-          FW_DIR="$ROOTFS/usr/lib/firmware"
-          for f in regulatory.db regulatory.db.p7s; do
-            if [ -L "$FW_DIR/$f" ]; then
-              target=$(sudo chroot "$ROOTFS" readlink -f "/usr/lib/firmware/$f" || true)
-              if [ -n "$target" ] && [ -f "$ROOTFS$target" ]; then
-                sudo cp "$ROOTFS$target" "$FW_DIR/$f.real"
-                sudo mv -f "$FW_DIR/$f.real" "$FW_DIR/$f"
-              fi
-            fi
-          done
-          ls -la "$FW_DIR"/regulatory* "$FW_DIR"/qca/ || true
-
-          # Basic system configuration: hostname, timezone, SSH root login, WiFi helper
-          echo "x2" | sudo tee "$ROOTFS/etc/hostname" >/dev/null
-          printf '127.0.0.1 localhost x2\n::1 localhost ip6-localhost ip6-loopback\n' \
-            | sudo tee "$ROOTFS/etc/hosts" >/dev/null
-          sudo ln -sf /usr/share/zoneinfo/Asia/Shanghai "$ROOTFS/etc/localtime"
-          echo "Asia/Shanghai" | sudo tee "$ROOTFS/etc/timezone" >/dev/null
-
-          # Configure SSH: initial root password "x2linux" (user should change via passwd)
-          echo "root:x2linux" | sudo chroot "$ROOTFS" /usr/sbin/chpasswd
-          sudo mkdir -p "$ROOTFS/etc/ssh/sshd_config.d"
-          printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' \
-            | sudo tee "$ROOTFS/etc/ssh/sshd_config.d/99-x2-root.conf" >/dev/null
-
-          # Helper scripts and example WiFi config
-          sudo mkdir -p "$ROOTFS/usr/local/sbin" "$ROOTFS/etc/wpa_supplicant"
-          sudo cp scripts/x2-wifi-up.sh "$ROOTFS/usr/local/sbin/x2-wifi-up.sh"
-          sudo sed -i 's/\r$//' "$ROOTFS/usr/local/sbin/x2-wifi-up.sh"
-          sudo chmod +x "$ROOTFS/usr/local/sbin/x2-wifi-up.sh"
-          cat <<'EOF' | sudo tee "$ROOTFS/etc/wpa_supplicant/wpa_supplicant-wlan0.conf.example" >/dev/null
-          ctrl_interface=/run/wpa_supplicant
-          update_config=1
-          country=CN
-
-          network={
-              ssid="YOUR_WIFI_SSID"
-              psk="YOUR_WIFI_PASSWORD"
-          }
-          EOF
-
-          # Point apt sources to the chosen mirror for fast on-device updates
-          cat <<EOF | sudo tee "$ROOTFS/etc/apt/sources.list" >/dev/null
-          deb ${FINAL_MIRROR} trixie main contrib non-free non-free-firmware
-          deb ${FINAL_MIRROR} trixie-updates main contrib non-free non-free-firmware
-          deb ${FINAL_MIRROR}-security trixie-security main contrib non-free non-free-firmware
-          EOF
-
-          # Clean apt caches and pack rootfs preserving permissions & symlinks
-          sudo rm -rf "$ROOTFS/var/cache/apt/archives/"*.deb "$ROOTFS/var/lib/apt/lists/"*
-          sudo tar --numeric-owner -C "$ROOTFS" -cJf bundle/debian13-x2-rootfs.tar.xz .
-          sudo rm -rf "$ROOTFS" bundle/modules-stage
-
-      - name: Finalize bundle and checksums
-        run: |
-          set -euo pipefail
           cd bundle
           {
             echo "kernel_ref=${{ github.event.inputs.kernel_ref || 'v6.19.5-msm8996' }}"
             echo "kernel_rev=${KERNEL_REV}"
             echo "kernel_release=${KERNEL_RELEASE}"
             echo "built_at=$(date -u +%FT%TZ)"
-            echo "default_root_password=x2linux"
           } > BUILD-INFO
           sha256sum \
             boot-x2-debian-disk.img \
@@ -363,8 +385,7 @@ jobs:
             modules.tar.xz \
             busybox-aarch64 \
             initramfs-debian-disk.gz \
-            initramfs-debian-systemd.gz \
-            debian13-x2-rootfs.tar.xz > SHA256SUMS
+            initramfs-debian-systemd.gz > SHA256SUMS
           ls -lh
 
       - name: Upload bootable bundle (kernel + boot.img + busybox + modules)
@@ -384,12 +405,66 @@ jobs:
             bundle/SHA256SUMS
           retention-days: 30
 
-      - name: Upload Debian 13 rootfs tarball
+  assemble-rootfs:
+    needs: [build-debian-base, build-kernel-boot]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd xz-utils kmod qemu-user-static binfmt-support
+          sudo update-binfmts --enable qemu-aarch64 2>/dev/null || true
+          sudo systemctl restart systemd-binfmt 2>/dev/null || true
+
+      - name: Download Debian 13 base rootfs
+        uses: actions/download-artifact@v4
+        with:
+          name: intermediate-debian13-base-${{ github.run_number }}
+          path: in-base
+
+      - name: Download boot bundle (modules)
+        uses: actions/download-artifact@v4
+        with:
+          name: x2-boot-bundle-${{ github.run_number }}
+          path: in-boot
+
+      - name: Merge kernel modules into Debian 13 rootfs and pack
+        env:
+          KERNEL_RELEASE: ${{ needs.build-kernel-boot.outputs.kernel_release }}
+          KERNEL_REV: ${{ needs.build-kernel-boot.outputs.kernel_rev }}
+        run: |
+          set -euo pipefail
+          ROOTFS="$PWD/rootfs"
+          mkdir -p "$ROOTFS" out
+          sudo tar --numeric-owner -C "$ROOTFS" --zstd -xf in-base/debian13-base.tar.zst
+          test -L "$ROOTFS/lib"
+
+          # Extract compiled kernel modules into usr/lib/modules and run depmod
+          sudo tar --numeric-owner -C "$ROOTFS" -xJf in-boot/modules.tar.xz
+          sudo chroot "$ROOTFS" /usr/sbin/depmod "$KERNEL_RELEASE"
+          test -f "$ROOTFS/usr/lib/modules/$KERNEL_RELEASE/modules.dep"
+
+          # Pack final rootfs with xz
+          sudo tar --numeric-owner -C "$ROOTFS" -cJf out/debian13-x2-rootfs.tar.xz .
+          sudo chown "$(id -u):$(id -g)" out/debian13-x2-rootfs.tar.xz
+
+          {
+            echo "kernel_release=${KERNEL_RELEASE}"
+            echo "kernel_rev=${KERNEL_REV}"
+            echo "default_root_password=x2linux"
+            echo "built_at=$(date -u +%FT%TZ)"
+          } > out/BUILD-INFO
+          (cd out && sha256sum debian13-x2-rootfs.tar.xz > SHA256SUMS)
+          ls -lh out/
+
+      - name: Upload final Debian 13 rootfs tarball
         uses: actions/upload-artifact@v4
         with:
           name: x2-debian13-rootfs-${{ github.run_number }}
           path: |
-            bundle/debian13-x2-rootfs.tar.xz
-            bundle/BUILD-INFO
-            bundle/SHA256SUMS
+            out/debian13-x2-rootfs.tar.xz
+            out/BUILD-INFO
+            out/SHA256SUMS
           retention-days: 30
