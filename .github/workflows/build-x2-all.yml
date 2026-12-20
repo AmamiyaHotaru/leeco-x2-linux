@@ -1,0 +1,395 @@
+name: Build complete x2 Linux + Debian 13 bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: "msm8996-mainline/linux ref (tag/branch)"
+        required: true
+        default: "v6.19.5-msm8996"
+      debian_mirror:
+        description: "Debian mirror for final /etc/apt/sources.list"
+        required: false
+        default: "http://mirrors.aliyun.com/debian"
+  push:
+    paths:
+      - ".github/workflows/build-x2-all.yml"
+
+env:
+  KERNEL_REPO: https://gitlab.com/msm8996-mainline/linux.git
+
+jobs:
+  build-all:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout fork repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                      /usr/local/graalvm /usr/local/.ghcup 2>/dev/null || true
+          sudo apt-get clean
+          docker image prune -af 2>/dev/null || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev \
+            device-tree-compiler lz4 zstd xz-utils cpio kmod \
+            clang lld llvm make git python3 \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
+            mmdebstrap qemu-user-static binfmt-support debian-archive-keyring
+          sudo update-binfmts --enable qemu-aarch64 2>/dev/null || true
+          sudo systemctl restart systemd-binfmt 2>/dev/null || true
+          # Ensure Ubuntu 24.04 has up-to-date Debian 13 (trixie) archive keys
+          KEYRING_DEB=$(curl -fsSL http://deb.debian.org/debian/pool/main/d/debian-archive-keyring/ \
+            | grep -oE 'debian-archive-keyring_[0-9][^"]*_all\.deb' | sort -V | tail -1 || true)
+          if [ -n "$KEYRING_DEB" ]; then
+            echo "Installing latest keyring: $KEYRING_DEB"
+            curl -fsSL "http://deb.debian.org/debian/pool/main/d/debian-archive-keyring/$KEYRING_DEB" -o /tmp/keyring.deb
+            sudo dpkg -i /tmp/keyring.deb || true
+            rm -f /tmp/keyring.deb
+          fi
+          clang --version | head -1
+          dtc --version
+          mmdebstrap --version
+
+      - name: Clone mainline msm8996 kernel
+        env:
+          REF: ${{ github.event.inputs.kernel_ref || 'v6.19.5-msm8996' }}
+        run: |
+          git clone --depth 1 --branch "$REF" "$KERNEL_REPO" kernel-src
+          cd kernel-src
+          echo "KERNEL_REV=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log --oneline -1
+
+      - name: Apply Le Max 2 DTS, panel driver, and kernel patches
+        run: |
+          set -euo pipefail
+          DTS=kernel-src/arch/arm64/boot/dts/qcom/msm8996-leeco-x2.dts
+          cp kernel/patches/0001-arm64-dts-qcom-add-LeEco-Le-Max-2.dts "$DTS"
+
+          MF=kernel-src/arch/arm64/boot/dts/qcom/Makefile
+          if ! grep -q "msm8996-leeco-x2" "$MF"; then
+            awk '
+              { print }
+              /msm8996-oneplus3\.dtb/ && !done {
+                printf "dtb-$(CONFIG_ARCH_QCOM)\t+= msm8996-leeco-x2.dtb\n"
+                done = 1
+              }
+            ' "$MF" > "$MF.new" && mv "$MF.new" "$MF"
+          fi
+          grep -n "leeco-x2" "$MF"
+
+          cp kernel/patches/panel-sharp-leeco-x2.c \
+             kernel-src/drivers/gpu/drm/panel/panel-sharp-leeco-x2.c
+          cat kernel/patches/panel-Kconfig.fragment \
+            >> kernel-src/drivers/gpu/drm/panel/Kconfig
+          echo 'obj-$(CONFIG_DRM_PANEL_SHARP_LEECO_X2) += panel-sharp-leeco-x2.o' \
+            >> kernel-src/drivers/gpu/drm/panel/Makefile
+
+          sed -i 's|#include <linux/of_platform.h>|#include <linux/of_platform.h>\n#include <linux/of_device.h>|' \
+            kernel-src/drivers/gpu/drm/panel/panel-sony-synaptics-jdi.c
+
+          cd kernel-src
+          shopt -s nullglob
+          for p in ../kernel/patches/*.patch; do
+            echo "=== applying $p"
+            git apply -v "$p"
+          done
+
+      - name: Configure kernel
+        run: |
+          set -euo pipefail
+          cd kernel-src
+          cp ../kernel/config-x2-msm8996-va39.aarch64 .config
+          sed -i 's/^CONFIG_DEBUG_INFO_BTF=y/# CONFIG_DEBUG_INFO_BTF is not set/' .config
+          make ARCH=arm64 LLVM=1 olddefconfig >/dev/null
+
+          for opt in \
+            ARCH_QCOM DRM_MSM SCSI_UFS_QCOM PHY_QCOM_QMP_UFS \
+            TOUCHSCREEN_ATMEL_MXT PINCTRL_MSM8996 QCOM_TSENS ATH10K_PCI \
+            ARM_PSCI_CPUIDLE ARM_PSCI_CPUIDLE_DOMAIN; do
+            scripts/config --file .config -e "$opt"
+          done
+
+          scripts/config --file .config \
+            -e PSTORE -e PSTORE_RAM -e PSTORE_CONSOLE -e PSTORE_PMSG \
+            -e PSTORE_DEFLATE_COMPRESS -e PSTORE_DEFLATE_COMPRESS_DEFAULT \
+            -e DETECT_HUNG_TASK -e SOFTLOCKUP_DETECTOR -e LOCKUP_DETECTOR \
+            -e HARDLOCKUP_DETECTOR -e PERF_EVENTS
+
+          scripts/config --file .config \
+            -e USB -e USB_DWC3 -e USB_DWC3_DUAL_ROLE -e USB_GADGET \
+            -e USB_CONFIGFS -e USB_CONFIGFS_SERIAL -e USB_CONFIGFS_ACM \
+            -e USB_CONFIGFS_NCM -e USB_F_ACM -e USB_F_NCM -e USB_U_ETHER \
+            -e TYPEC -e PHY_QCOM_QMP_USB -e PHY_QCOM_QUSB2 \
+            -e DEVTMPFS -e DEVTMPFS_MOUNT -e BLK_DEV_INITRD
+
+          scripts/config --file .config \
+            -e DRM -e DRM_SIMPLEDRM -e FRAMEBUFFER_CONSOLE \
+            -e DRM_PANEL_SHARP_LEECO_X2
+
+          make ARCH=arm64 LLVM=1 olddefconfig >/dev/null
+
+          echo "=== key options ==="
+          grep -E "CONFIG_(ARCH_QCOM|DRM_MSM|DRM_SIMPLEDRM|DRM_PANEL_SHARP_LEECO_X2|SCSI_UFS_QCOM|PHY_QCOM_QMP_UFS|TOUCHSCREEN_ATMEL_MXT|PINCTRL_MSM8996|PSTORE_RAM|USB_DWC3|USB_CONFIGFS|USB_CONFIGFS_ACM|USB_CONFIGFS_NCM|USB_F_NCM|USB_F_ACM|ATH10K|BT_QCA|BT_HCIUART|FRAMEBUFFER_CONSOLE)=" .config || true
+
+      - name: Build kernel, DTB, and modules
+        run: |
+          set -eo pipefail
+          cd kernel-src
+          set +e
+          make ARCH=arm64 LLVM=1 -j"$(nproc)" Image.gz qcom/msm8996-leeco-x2.dtb modules > ../build.log 2>&1
+          rc=$?
+          set -e
+          echo "make exited with $rc"
+          if [ "$rc" -ne 0 ]; then
+            grep -nE "error:|Error [0-9]|No rule to make target" ../build.log | head -40 || true
+            tail -80 ../build.log
+            exit $rc
+          fi
+
+          mkdir -p ../bundle/modules-stage
+          make ARCH=arm64 LLVM=1 INSTALL_MOD_PATH=../bundle/modules-stage/usr INSTALL_MOD_STRIP=1 modules_install >/dev/null
+          KREL=$(ls ../bundle/modules-stage/usr/lib/modules | head -1)
+          echo "KERNEL_RELEASE=$KREL" >> "$GITHUB_ENV"
+          echo "Built kernel release: $KREL"
+          rm -f "../bundle/modules-stage/usr/lib/modules/$KREL/build" \
+                "../bundle/modules-stage/usr/lib/modules/$KREL/source"
+
+          cp arch/arm64/boot/Image.gz ../bundle/Image.gz
+          cp arch/arm64/boot/dts/qcom/msm8996-leeco-x2.dtb ../bundle/msm8996-leeco-x2.dtb
+          tar -C ../bundle/modules-stage -cJf ../bundle/modules.tar.xz usr/lib/modules
+          cd ..
+          rm -rf kernel-src
+
+      - name: Build static aarch64 BusyBox
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch 1_37_0 https://git.busybox.net/busybox busybox-src
+          cd busybox-src
+          make CROSS_COMPILE=aarch64-linux-gnu- defconfig >/dev/null
+          sed -i 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' .config
+          sed -i 's/^CONFIG_TC=y/# CONFIG_TC is not set/' .config
+          sed -i 's/^CONFIG_SHA1_HWACCEL=y/# CONFIG_SHA1_HWACCEL is not set/' .config
+          sed -i 's/^CONFIG_SHA256_HWACCEL=y/# CONFIG_SHA256_HWACCEL is not set/' .config
+          make CROSS_COMPILE=aarch64-linux-gnu- oldconfig </dev/null
+          make CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" busybox
+          file busybox
+          qemu-aarch64-static ./busybox --list | grep -E '^(udhcpd|telnetd|ntpd|xz|tar|chroot|netstat)$' | sort -u
+          cp busybox ../bundle/busybox-aarch64
+          chmod +x ../bundle/busybox-aarch64
+          cd ..
+          rm -rf busybox-src
+
+      - name: Build initramfs and boot images (disk + systemd)
+        run: |
+          set -euo pipefail
+          R=initramfs-root
+          rm -rf "$R"
+          mkdir -p "$R"/{bin,sbin,proc,sys,dev,etc,tmp,usr/bin,usr/sbin,data,newroot}
+          cp bundle/busybox-aarch64 "$R/bin/busybox"
+          chmod +x "$R/bin/busybox"
+          for a in sh mount umount mkdir ls cat echo sleep dmesg mdev ln \
+                   ifconfig ip setsid head tail grep ps free chroot udhcpd \
+                   telnetd netstat stty stat date mv rm cp xz tar ntpd \
+                   timeout killall sync; do
+            ln -sf busybox "$R/bin/$a"
+          done
+          cp initramfs/init "$R/init"
+          sed -i 's/\r$//' "$R/init"
+          chmod +x "$R/init"
+          ln -sf init "$R/sbin/init"
+          printf 'root:x:0:0:root:/root:/bin/sh\n' > "$R/etc/passwd"
+          printf '::respawn:/bin/sh\n' > "$R/etc/inittab"
+          ( cd "$R" && find . | cpio -o -H newc --quiet ) > bundle/base-initramfs.cpio
+
+          # Normalize init scripts to LF
+          cp initramfs/init-debian-disk bundle/init-debian-disk
+          cp initramfs/init-debian-systemd bundle/init-debian-systemd
+          sed -i 's/\r$//' bundle/init-debian-disk bundle/init-debian-systemd
+
+          python3 scripts/build-initramfs.py \
+            bundle/base-initramfs.cpio \
+            bundle/init-debian-disk \
+            bundle/initramfs-debian-disk.cpio \
+            bundle/initramfs-debian-disk.gz
+
+          python3 scripts/build-initramfs.py \
+            bundle/base-initramfs.cpio \
+            bundle/init-debian-systemd \
+            bundle/initramfs-debian-systemd.cpio \
+            bundle/initramfs-debian-systemd.gz
+
+          CMDLINE="console=tty0 module_blacklist=rmtfs_mem,qcom_q6v5_pas,qcom_q6v5_adsp"
+
+          python3 scripts/make-bootimg.py \
+            bundle/Image.gz \
+            bundle/msm8996-leeco-x2.dtb \
+            bundle/boot-x2-debian-disk.img \
+            --ramdisk bundle/initramfs-debian-disk.gz \
+            --cmdline "$CMDLINE"
+
+          python3 scripts/make-bootimg.py \
+            bundle/Image.gz \
+            bundle/msm8996-leeco-x2.dtb \
+            bundle/boot-x2-debian-systemd.img \
+            --ramdisk bundle/initramfs-debian-systemd.gz \
+            --cmdline "$CMDLINE"
+
+          # Verify both boot images are strictly under LK's 64 MiB limit
+          for img in bundle/boot-x2-debian-disk.img bundle/boot-x2-debian-systemd.img; do
+            sz=$(stat -c %s "$img")
+            echo "$img: $sz bytes"
+            test "$sz" -lt 67108864
+          done
+
+          rm -f bundle/base-initramfs.cpio bundle/*.cpio bundle/init-debian-*
+
+      - name: Build pre-configured Debian 13 (trixie) arm64 rootfs
+        env:
+          FINAL_MIRROR: ${{ github.event.inputs.debian_mirror || 'http://mirrors.aliyun.com/debian' }}
+        run: |
+          set -euo pipefail
+          ROOTFS="$PWD/debian13-rootfs"
+          sudo rm -rf "$ROOTFS"
+
+          sudo mmdebstrap \
+            --architectures=arm64 \
+            --variant=minbase \
+            --components="main,contrib,non-free,non-free-firmware" \
+            --include="systemd,systemd-sysv,dbus,udev,kmod,sudo,bash,coreutils,util-linux,procps,less,nano,ca-certificates,curl,wget,iproute2,iputils-ping,net-tools,openssh-server,wpasupplicant,dhcpcd-base,iw,rfkill,wireless-regdb,firmware-atheros,bluez,tzdata" \
+            trixie "$ROOTFS" "http://deb.debian.org/debian"
+
+          # Verify usr-merged /lib -> usr/lib symlink
+          test -L "$ROOTFS/lib"
+
+          # Install compiled kernel modules into usr/lib/modules and run depmod
+          sudo cp -a bundle/modules-stage/usr/lib/modules "$ROOTFS/usr/lib/"
+          sudo chroot "$ROOTFS" /usr/sbin/depmod "$KERNEL_RELEASE"
+
+          # Install LeEco x2 QCA6174 Android board data (both required names)
+          QCA_DIR="$ROOTFS/usr/lib/firmware/ath10k/QCA6174/hw3.0"
+          sudo mkdir -p "$QCA_DIR"
+          sudo cp firmware/qca6174/bdwlan30.bin "$QCA_DIR/board.bin"
+          sudo cp firmware/qca6174/bdwlan30.bin "$QCA_DIR/board-pci-0000:01:00.0.bin"
+          sudo chmod 0644 "$QCA_DIR/board.bin" "$QCA_DIR/board-pci-0000:01:00.0.bin"
+
+          # Disable firmware-6.bin so ath10k uses stable firmware-4.bin
+          for f in "$QCA_DIR"/firmware-6.bin*; do
+            [ -e "$f" ] || continue
+            sudo mv "$f" "$f.disabled"
+          done
+          ls -la "$QCA_DIR"
+
+          # Materialize regulatory.db & .p7s as real files (not absolute symlinks)
+          FW_DIR="$ROOTFS/usr/lib/firmware"
+          for f in regulatory.db regulatory.db.p7s; do
+            if [ -L "$FW_DIR/$f" ]; then
+              target=$(sudo chroot "$ROOTFS" readlink -f "/usr/lib/firmware/$f" || true)
+              if [ -n "$target" ] && [ -f "$ROOTFS$target" ]; then
+                sudo cp "$ROOTFS$target" "$FW_DIR/$f.real"
+                sudo mv -f "$FW_DIR/$f.real" "$FW_DIR/$f"
+              fi
+            fi
+          done
+          ls -la "$FW_DIR"/regulatory* "$FW_DIR"/qca/ || true
+
+          # Basic system configuration: hostname, timezone, SSH root login, WiFi helper
+          echo "x2" | sudo tee "$ROOTFS/etc/hostname" >/dev/null
+          printf '127.0.0.1 localhost x2\n::1 localhost ip6-localhost ip6-loopback\n' \
+            | sudo tee "$ROOTFS/etc/hosts" >/dev/null
+          sudo ln -sf /usr/share/zoneinfo/Asia/Shanghai "$ROOTFS/etc/localtime"
+          echo "Asia/Shanghai" | sudo tee "$ROOTFS/etc/timezone" >/dev/null
+
+          # Configure SSH: initial root password "x2linux" (user should change via passwd)
+          echo "root:x2linux" | sudo chroot "$ROOTFS" /usr/sbin/chpasswd
+          sudo mkdir -p "$ROOTFS/etc/ssh/sshd_config.d"
+          printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' \
+            | sudo tee "$ROOTFS/etc/ssh/sshd_config.d/99-x2-root.conf" >/dev/null
+
+          # Helper scripts and example WiFi config
+          sudo mkdir -p "$ROOTFS/usr/local/sbin" "$ROOTFS/etc/wpa_supplicant"
+          sudo cp scripts/x2-wifi-up.sh "$ROOTFS/usr/local/sbin/x2-wifi-up.sh"
+          sudo sed -i 's/\r$//' "$ROOTFS/usr/local/sbin/x2-wifi-up.sh"
+          sudo chmod +x "$ROOTFS/usr/local/sbin/x2-wifi-up.sh"
+          cat <<'EOF' | sudo tee "$ROOTFS/etc/wpa_supplicant/wpa_supplicant-wlan0.conf.example" >/dev/null
+          ctrl_interface=/run/wpa_supplicant
+          update_config=1
+          country=CN
+
+          network={
+              ssid="YOUR_WIFI_SSID"
+              psk="YOUR_WIFI_PASSWORD"
+          }
+          EOF
+
+          # Point apt sources to the chosen mirror for fast on-device updates
+          cat <<EOF | sudo tee "$ROOTFS/etc/apt/sources.list" >/dev/null
+          deb ${FINAL_MIRROR} trixie main contrib non-free non-free-firmware
+          deb ${FINAL_MIRROR} trixie-updates main contrib non-free non-free-firmware
+          deb ${FINAL_MIRROR}-security trixie-security main contrib non-free non-free-firmware
+          EOF
+
+          # Clean apt caches and pack rootfs preserving permissions & symlinks
+          sudo rm -rf "$ROOTFS/var/cache/apt/archives/"*.deb "$ROOTFS/var/lib/apt/lists/"*
+          sudo tar --numeric-owner -C "$ROOTFS" -cJf bundle/debian13-x2-rootfs.tar.xz .
+          sudo rm -rf "$ROOTFS" bundle/modules-stage
+
+      - name: Finalize bundle and checksums
+        run: |
+          set -euo pipefail
+          cd bundle
+          {
+            echo "kernel_ref=${{ github.event.inputs.kernel_ref || 'v6.19.5-msm8996' }}"
+            echo "kernel_rev=${KERNEL_REV}"
+            echo "kernel_release=${KERNEL_RELEASE}"
+            echo "built_at=$(date -u +%FT%TZ)"
+            echo "default_root_password=x2linux"
+          } > BUILD-INFO
+          sha256sum \
+            boot-x2-debian-disk.img \
+            boot-x2-debian-systemd.img \
+            Image.gz \
+            msm8996-leeco-x2.dtb \
+            modules.tar.xz \
+            busybox-aarch64 \
+            initramfs-debian-disk.gz \
+            initramfs-debian-systemd.gz \
+            debian13-x2-rootfs.tar.xz > SHA256SUMS
+          ls -lh
+
+      - name: Upload bootable bundle (kernel + boot.img + busybox + modules)
+        uses: actions/upload-artifact@v4
+        with:
+          name: x2-boot-bundle-${{ github.run_number }}
+          path: |
+            bundle/boot-x2-debian-disk.img
+            bundle/boot-x2-debian-systemd.img
+            bundle/Image.gz
+            bundle/msm8996-leeco-x2.dtb
+            bundle/modules.tar.xz
+            bundle/busybox-aarch64
+            bundle/initramfs-debian-disk.gz
+            bundle/initramfs-debian-systemd.gz
+            bundle/BUILD-INFO
+            bundle/SHA256SUMS
+          retention-days: 30
+
+      - name: Upload Debian 13 rootfs tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: x2-debian13-rootfs-${{ github.run_number }}
+          path: |
+            bundle/debian13-x2-rootfs.tar.xz
+            bundle/BUILD-INFO
+            bundle/SHA256SUMS
+          retention-days: 30
